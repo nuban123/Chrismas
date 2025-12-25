@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>互动圣诞树 - 定制版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Arial', sans-serif; }
+        canvas { display: block; }
+        #video-input { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; z-index: -1; }
+        #ui-layer { position: absolute; top: 20px; right: 20px; z-index: 10; }
+        #fullscreen-btn {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            color: white;
+            padding: 10px 20px;
+            cursor: pointer;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+            font-size: 12px;
+            transition: all 0.3s ease;
+            backdrop-filter: blur(5px);
+        }
+        #fullscreen-btn:hover {
+            background: rgba(255, 255, 255, 0.3);
+            box-shadow: 0 0 15px rgba(68, 136, 255, 0.5);
+        }
+        #loader {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #4488ff; font-size: 14px; letter-spacing: 3px;
+            pointer-events: none; transition: opacity 0.5s;
+            text-shadow: 0 0 10px #000;
+        }
+        #instructions {
+            position: absolute; bottom: 30px; width: 100%;
+            text-align: center; color: rgba(255, 255, 255, 0.5);
+            font-size: 12px; pointer-events: none;
+            text-transform: uppercase; letter-spacing: 1px;
+            line-height: 1.5;
+        }
+    </style>
+    <!-- Import Maps -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <!-- MediaPipe Libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+    <video id="video-input" playsinline></video>
+    <div id="loader">系统初始化中...</div>
+    <div id="instructions">
+        握拳: 旋转视角 | 1-3指: 倒数 | 5指: 惊喜时刻<br>
+    </div>
+    <div id="ui-layer">
+        <button id="fullscreen-btn">全屏体验</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- Configuration ---
+        const CONFIG = {
+            particleCount: 30000, // 增加粒子数量以获得更清晰的文字
+            snowCount: 2000,
+            colorLightBlue: new THREE.Color(0xa0d2ff),
+            colorIceBlue: new THREE.Color(0xc2e0ff),
+            colorWhite: new THREE.Color(0xffffff),
+            colorCyan: new THREE.Color(0x00ffff),
+            colorYellow: new THREE.Color(0xffaa00), // 调整为更暖的金色
+            colorTrunk: new THREE.Color(0x5C4033),
+            defaultCameraZ: 400,
+            bloomStrength: 1.8,
+            bloomRadius: 0.5,
+            bloomThreshold: 0.1
+        };
+
+        // --- Global State ---
+        let currentState = 'IDLE';
+        let scene, camera, renderer, composer;
+        let particleSystem, snowSystem;
+        let trunkMesh, starMesh;
+        let time = 0;
+        let explodeTimeout = null; // 用于存储定时器
+
+        // --- Camera Interaction State ---
+        let targetCameraPos = new THREE.Vector3(0, 0, CONFIG.defaultCameraZ);
+        let currentCameraPos = new THREE.Vector3(0, 0, CONFIG.defaultCameraZ);
+        let isControllingCamera = false;
+
+        // --- Helper: Generate Star/Snow Texture ---
+        function createStarTexture(isSnow = false) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            if (isSnow) {
+                grad.addColorStop(0, 'rgba(255, 255, 255, 0.9)');
+                grad.addColorStop(0.5, 'rgba(255, 255, 255, 0.3)');
+                grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            } else {
+                grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+                grad.addColorStop(0.2, 'rgba(200, 230, 255, 0.8)');
+                grad.addColorStop(0.5, 'rgba(160, 210, 255, 0.2)');
+                grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 64, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // --- Helper: Text to Points (For Numbers) ---
+        function getTextPoints(text) {
+            const canvas = document.createElement('canvas');
+            const size = 200;
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            ctx.font = 'bold 160px Arial';
+            ctx.fillStyle = 'white';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, size/2, size/2);
+            const imageData = ctx.getImageData(0, 0, size, size);
+            const points = [];
+            for(let y=0; y<size; y+=2) {
+                for(let x=0; x<size; x+=2) {
+                    const alpha = imageData.data[(y * size + x) * 4 + 3];
+                    if(alpha > 128) {
+                        points.push({ x: (x / size - 0.5) * 150, y: -(y / size - 0.5) * 150, z: 0 });
+                    }
+                }
+            }
+            return points;
+        }
+
+        // --- Helper: Tree Points Generator ---
+        function getTreePoints(count) {
+            const points = [];
+            for (let i = 0; i < count; i++) {
+                const p = i / count;
+                const y = (p - 0.5) * 200;
+                const maxRadius = (1 - p) * 80;
+                const angle = p * Math.PI * 40;
+                let radius;
+                if (Math.random() < 0.7) {
+                    radius = Math.random() ** 0.5 * maxRadius;
+                } else {
+                    radius = maxRadius + Math.random() * 4;
+                }
+                const x = Math.cos(angle) * radius;
+                const z = Math.sin(angle) * radius;
+                points.push({ x, y, z });
+            }
+            return points;
+        }
+
+        // --- Create Objects ---
+        function createTrunk() {
+            const trunkGeometry = new THREE.CylinderGeometry(8, 12, 50, 16);
+            const trunkMaterial = new THREE.MeshStandardMaterial({
+                color: CONFIG.colorTrunk, roughness: 0.8, metalness: 0.2,
+                emissive: 0x2a1a10, emissiveIntensity: 0.5
+            });
+            const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
+            trunk.position.y = -120;
+            trunk.visible = false;
+            return trunk;
+        }
+
+        function createStar() {
+            const starShape = new THREE.Shape();
+            const outerRadius = 12; const innerRadius = 6;
+            for (let i = 0; i < 10; i++) {
+                const angle = (i * Math.PI) / 5;
+                const radius = i % 2 === 0 ? outerRadius : innerRadius;
+                if (i === 0) starShape.moveTo(radius * Math.sin(angle), radius * Math.cos(angle));
+                else starShape.lineTo(radius * Math.sin(angle), radius * Math.cos(angle));
+            }
+            starShape.closePath();
+            const extrudeSettings = { depth: 4, bevelEnabled: true, bevelThickness: 1, bevelSize: 1, bevelSegments: 3 };
+            const starGeometry = new THREE.ExtrudeGeometry(starShape, extrudeSettings);
+            const starMaterial = new THREE.MeshStandardMaterial({
+                color: CONFIG.colorYellow, emissive: CONFIG.colorYellow, emissiveIntensity: 0.8, roughness: 0.3
+            });
+            const star = new THREE.Mesh(starGeometry, starMaterial);
+            star.position.y = 110;
+            star.visible = false;
+            return star;
+        }
+
+        // --- Snow System Class ---
+        class SnowParticles {
+            constructor() {
+                this.geometry = new THREE.BufferGeometry();
+                const positions = new Float32Array(CONFIG.snowCount * 3);
+                this.velocities = new Float32Array(CONFIG.snowCount);
+                for(let i=0; i<CONFIG.snowCount; i++) {
+                    positions[i*3] = (Math.random() - 0.5) * 1000;
+                    positions[i*3+1] = (Math.random() - 0.5) * 800;
+                    positions[i*3+2] = (Math.random() - 0.5) * 800;
+                    this.velocities[i] = 0.5 + Math.random() * 1.5;
+                }
+                this.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                const material = new THREE.PointsMaterial({
+                    color: 0xffffff, size: 3, map: createStarTexture(true),
+                    transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false
+                });
+                this.mesh = new THREE.Points(this.geometry, material);
+                scene.add(this.mesh);
+            }
+            update() {
+                const positions = this.geometry.attributes.position.array;
+                for(let i=0; i<CONFIG.snowCount; i++) {
+                    positions[i*3+1] -= this.velocities[i];
+                    positions[i*3] += Math.sin(time + positions[i*3+1] * 0.01) * 0.2;
+                    if (positions[i*3+1] < -400) {
+                        positions[i*3+1] = 400;
+                        positions[i*3] = (Math.random() - 0.5) * 1000;
+                        positions[i*3+2] = (Math.random() - 0.5) * 800;
+                    }
+                }
+                this.geometry.attributes.position.needsUpdate = true;
+            }
+        }
+
+        // --- Main Particle System Class ---
+        class MagicParticles {
+            constructor() {
+                this.geometry = new THREE.BufferGeometry();
+                this.positions = new Float32Array(CONFIG.particleCount * 3);
+                this.targets = new Float32Array(CONFIG.particleCount * 3);
+                this.colors = new Float32Array(CONFIG.particleCount * 3);
+                this.sizes = new Float32Array(CONFIG.particleCount);
+
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    this.positions[i*3] = (Math.random() - 0.5) * 600;
+                    this.positions[i*3+1] = (Math.random() - 0.5) * 600;
+                    this.positions[i*3+2] = (Math.random() - 0.5) * 600;
+                    this.sizes[i] = Math.random() * 3 + 1;
+                }
+                this.geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
+                this.geometry.setAttribute('color', new THREE.BufferAttribute(this.colors, 3));
+                this.geometry.setAttribute('size', new THREE.BufferAttribute(this.sizes, 1));
+
+                const material = new THREE.ShaderMaterial({
+                    uniforms: {
+                        pointTexture: { value: createStarTexture(false) },
+                        time: { value: 0.0 }
+                    },
+                    vertexShader: `
+                        attribute float size;
+                        attribute vec3 color;
+                        varying vec3 vColor;
+                        void main() {
+                            vColor = color;
+                            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                            gl_PointSize = size * (300.0 / -mvPosition.z);
+                            gl_Position = projectionMatrix * mvPosition;
+                        }
+                    `,
+                    fragmentShader: `
+                        uniform sampler2D pointTexture;
+                        varying vec3 vColor;
+                        void main() {
+                            gl_FragColor = vec4(vColor, 1.0);
+                            gl_FragColor = gl_FragColor * texture2D(pointTexture, gl_PointCoord);
+                            if (gl_FragColor.a < 0.1) discard;
+                        }
+                    `,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending,
+                    transparent: true
+                });
+                this.mesh = new THREE.Points(this.geometry, material);
+                scene.add(this.mesh);
+                this.setIdleTarget();
+            }
+
+            setIdleTarget() {
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    this.targets[i*3] = (Math.random() - 0.5) * 800;
+                    this.targets[i*3+1] = (Math.random() - 0.5) * 600;
+                    this.targets[i*3+2] = (Math.random() - 0.5) * 400;
+                    const darkBlue = Math.random() * 0.3;
+                    this.colors[i*3] = darkBlue;
+                    this.colors[i*3+1] = darkBlue + 0.1;
+                    this.colors[i*3+2] = 0.5 + Math.random() * 0.3;
+                }
+                this.geometry.attributes.color.needsUpdate = true;
+            }
+
+            setTreeTarget() {
+                const treePoints = getTreePoints(CONFIG.particleCount);
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    const p = treePoints[i % treePoints.length];
+                    this.targets[i*3] = p.x;
+                    this.targets[i*3+1] = p.y;
+                    this.targets[i*3+2] = p.z;
+                    const isIceBlue = Math.random() > 0.7;
+                    this.colors[i*3] = isIceBlue ? CONFIG.colorIceBlue.r : CONFIG.colorLightBlue.r;
+                    this.colors[i*3+1] = isIceBlue ? CONFIG.colorIceBlue.g : CONFIG.colorLightBlue.g;
+                    this.colors[i*3+2] = isIceBlue ? CONFIG.colorIceBlue.b : CONFIG.colorLightBlue.b;
+                }
+                this.geometry.attributes.color.needsUpdate = true;
+            }
+
+            // 新增：设置名字目标
+            setNameTarget() {
+                const text = "圣诞快乐呀！";
+                const canvas = document.createElement('canvas');
+                // 使用宽画布容纳长文字
+                const w = 1024;
+                const h = 256;
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                // 使用粗体和微软雅黑/黑体以保证显示清晰
+                ctx.font = 'bold 80px "Microsoft YaHei", "SimHei", Arial';
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(text, w / 2, h / 2);
+
+                const imageData = ctx.getImageData(0, 0, w, h);
+                const points = [];
+                // 采样间隔
+                const step = 4;
+                for(let y = 0; y < h; y += step) {
+                    for(let x = 0; x < w; x += step) {
+                        const alpha = imageData.data[(y * w + x) * 4 + 3];
+                        if(alpha > 128) {
+                            points.push({
+                                // 坐标映射调整，使文字居中并适应屏幕
+                                x: (x / w - 0.5) * 500, 
+                                y: -(y / h - 0.5) * 125, // 保持比例
+                                z: 0
+                            });
+                        }
+                    }
+                }
+
+                if(points.length === 0) return;
+
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    const p = points[i % points.length];
+                    const jitter = 2; // 稍微抖动让文字看起来更自然
+                    this.targets[i*3] = p.x + (Math.random()-0.5)*jitter;
+                    this.targets[i*3+1] = p.y + (Math.random()-0.5)*jitter;
+                    this.targets[i*3+2] = p.z + (Math.random()-0.5)*10;
+                    
+                    // 设置为黄色发光色
+                    this.colors[i*3] = CONFIG.colorYellow.r;
+                    this.colors[i*3+1] = CONFIG.colorYellow.g;
+                    this.colors[i*3+2] = CONFIG.colorYellow.b;
+                }
+                this.geometry.attributes.color.needsUpdate = true;
+            }
+
+            setNumberTarget(num) {
+                const points = getTextPoints(num.toString());
+                const len = points.length;
+                if(len === 0) return;
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    const p = points[i % len];
+                    const jitter = 5;
+                    this.targets[i*3] = p.x + (Math.random()-0.5)*jitter;
+                    this.targets[i*3+1] = p.y + (Math.random()-0.5)*jitter;
+                    this.targets[i*3+2] = p.z + (Math.random()-0.5)*20;
+                    this.colors[i*3] = CONFIG.colorWhite.r;
+                    this.colors[i*3+1] = CONFIG.colorWhite.g;
+                    this.colors[i*3+2] = CONFIG.colorWhite.b;
+                }
+                this.geometry.attributes.color.needsUpdate = true;
+            }
+
+            setExplosionTarget() {
+                for(let i=0; i<CONFIG.particleCount; i++) {
+                    const isCyan = Math.random() > 0.5;
+                    this.colors[i*3] = isCyan ? CONFIG.colorCyan.r : CONFIG.colorLightBlue.r;
+                    this.colors[i*3+1] = isCyan ? CONFIG.colorCyan.g : CONFIG.colorLightBlue.g;
+                    this.colors[i*3+2] = isCyan ? CONFIG.colorCyan.b : CONFIG.colorLightBlue.b;
+                }
+                this.geometry.attributes.color.needsUpdate = true;
+            }
+
+            update(dt) {
+                time += dt;
+                const positions = this.geometry.attributes.position.array;
+                this.mesh.material.uniforms.time.value = time;
+                const lerpSpeed = 0.08;
+
+                if (currentState === 'EXPLODE') {
+                    for(let i=0; i<CONFIG.particleCount; i++) {
+                        const px = positions[i*3];
+                        const py = positions[i*3+1];
+                        const pz = positions[i*3+2];
+                        
+                        // 简单的爆炸逻辑：如果没有方向则随机，否则沿当前方向移动
+                        const dirX = px || (Math.random()-0.5); 
+                        const dirY = py || (Math.random()-0.5);
+                        const dirZ = pz || (Math.random()-0.5);
+                        
+                        const len = Math.sqrt(dirX*dirX + dirY*dirY + dirZ*dirZ);
+                        let vx = (dirX / len) * 2.5; // 加快爆炸速度
+                        let vy = (dirY / len) * 2.5;
+                        let vz = (dirZ / len) * 2.5;
+                        
+                        vy -= 0.1; // 重力
+                        positions[i*3] += vx;
+                        positions[i*3+1] += vy;
+                        positions[i*3+2] += vz;
+
+                        // 边界重置
+                        if(len > 800) {
+                            positions[i*3] = (Math.random()-0.5) * 50;
+                            positions[i*3+1] = (Math.random()-0.5) * 50;
+                            positions[i*3+2] = (Math.random()-0.5) * 50;
+                        }
+                    }
+                } else {
+                    for(let i=0; i<CONFIG.particleCount; i++) {
+                        const tx = this.targets[i*3];
+                        const ty = this.targets[i*3+1];
+                        const tz = this.targets[i*3+2];
+
+                        let driftX = 0, driftY = 0;
+                        if(currentState === 'IDLE') {
+                            driftX = Math.sin(time + i) * 0.2;
+                            driftY = Math.cos(time + i) * 0.2;
+                        } else if (currentState === 'NAME') {
+                            // 文字状态加一点微弱的浮动
+                            driftX = Math.sin(time * 2 + i) * 0.5;
+                            driftY = Math.cos(time * 2 + i) * 0.5;
+                        }
+
+                        positions[i*3] += (tx + driftX - positions[i*3]) * lerpSpeed;
+                        positions[i*3+1] += (ty + driftY - positions[i*3+1]) * lerpSpeed;
+                        positions[i*3+2] += (tz - positions[i*3+2]) * lerpSpeed;
+                    }
+                }
+                this.geometry.attributes.position.needsUpdate = true;
+
+                // Rotation Control
+                if (currentState === 'TREE') {
+                    this.mesh.rotation.y += 0.001;
+                    if (trunkMesh) trunkMesh.rotation.y += 0.001;
+                    if (starMesh) starMesh.rotation.y += 0.001;
+                } else if (currentState === 'IDLE') {
+                    this.mesh.rotation.y += 0.0005;
+                } else {
+                    this.mesh.rotation.y = THREE.MathUtils.lerp(this.mesh.rotation.y, 0, 0.1);
+                    if (trunkMesh) trunkMesh.rotation.y = this.mesh.rotation.y;
+                    if (starMesh) starMesh.rotation.y = this.mesh.rotation.y;
+                }
+            }
+        }
+
+        // --- Init Three.js ---
+        function initThree() {
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000010, 0.001);
+            
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+            camera.position.z = CONFIG.defaultCameraZ;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.toneMapping = THREE.ReinhardToneMapping;
+            document.body.appendChild(renderer.domElement);
+
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = CONFIG.bloomThreshold;
+            bloomPass.strength = CONFIG.bloomStrength;
+            bloomPass.radius = CONFIG.bloomRadius;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            particleSystem = new MagicParticles();
+            snowSystem = new SnowParticles();
+
+            const ambientLight = new THREE.AmbientLight(0x404040, 2);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(0, 100, 200);
+            scene.add(dirLight);
+
+            trunkMesh = createTrunk();
+            scene.add(trunkMesh);
+            starMesh = createStar();
+            scene.add(starMesh);
+            
+            const starLight = new THREE.PointLight(CONFIG.colorYellow, 1, 100);
+            starLight.position.set(0, 110, 0);
+            scene.add(starLight);
+
+            window.addEventListener('resize', onWindowResize, false);
+            document.getElementById('fullscreen-btn').addEventListener('click', () => {
+                if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+                else document.exitFullscreen();
+            });
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function updateCamera() {
+            currentCameraPos.lerp(targetCameraPos, 0.05);
+            camera.position.copy(currentCameraPos);
+            camera.lookAt(0, 0, 0);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            particleSystem.update(0.016);
+            snowSystem.update();
+            updateCamera();
+            if (starMesh && currentState === 'TREE') {
+                const s = 1.0 + Math.sin(time * 3) * 0.1;
+                starMesh.scale.set(s, s, s);
+            }
+            composer.render();
+        }
+
+        // --- State Management ---
+        function changeState(newState) {
+            // 如果状态发生变化（除了从EXPLODE自动变NAME的情况），清除之前的定时器
+            if (explodeTimeout && newState !== 'NAME') {
+                clearTimeout(explodeTimeout);
+                explodeTimeout = null;
+            }
+            
+            // 避免重复设置同一状态，但允许从EXPLODE进入NAME
+            if (currentState === newState) return;
+            
+            currentState = newState;
+            
+            const isTree = (newState === 'TREE');
+            if (trunkMesh) trunkMesh.visible = isTree;
+            if (starMesh) starMesh.visible = isTree;
+
+            if (newState === 'IDLE') {
+                particleSystem.setIdleTarget();
+            } else if (newState === 'TREE') {
+                particleSystem.setTreeTarget();
+            } else if (newState === 'ONE') {
+                particleSystem.setNumberTarget(1);
+            } else if (newState === 'TWO') {
+                particleSystem.setNumberTarget(2);
+            } else if (newState === 'THREE') {
+                particleSystem.setNumberTarget(3);
+            } else if (newState === 'EXPLODE') {
+                particleSystem.setExplosionTarget();
+                // 设置2秒后显示名字
+                explodeTimeout = setTimeout(() => {
+                    changeState('NAME');
+                }, 2000);
+            } else if (newState === 'NAME') {
+                particleSystem.setNameTarget();
+            }
+        }
+
+        // --- MediaPipe Hand Tracking ---
+        function initMediaPipe() {
+            const videoElement = document.getElementById('video-input');
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.6,
+                minTrackingConfidence: 0.6
+            });
+            hands.onResults(onResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640,
+                height: 480
+            });
+            cameraUtils.start();
+        }
+
+        function countFingers(landmarks) {
+            let count = 0;
+            const thumbTip = landmarks[4];
+            const pinkyMcp = landmarks[17];
+            const thumbIp = landmarks[3];
+            if (landmarks[8].y < landmarks[6].y) count++;
+            if (landmarks[12].y < landmarks[10].y) count++;
+            if (landmarks[16].y < landmarks[14].y) count++;
+            if (landmarks[20].y < landmarks[18].y) count++;
+            if (Math.abs(thumbTip.x - pinkyMcp.x) > Math.abs(thumbIp.x - pinkyMcp.x)) count++;
+            return count;
+        }
+
+        function isFist(landmarks) {
+            const tips = [8, 12, 16, 20];
+            let folded = true;
+            for(let t of tips) {
+                if (landmarks[t].y < landmarks[t-2].y) {
+                    folded = false;
+                    break;
+                }
+            }
+            return folded;
+        }
+
+        let lastGestureTime = 0;
+        const GESTURE_COOLDOWN = 200;
+
+        function onResults(results) {
+            const now = Date.now();
+            document.getElementById('loader').style.opacity = 0;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                const fingers = countFingers(landmarks);
+                const fist = isFist(landmarks);
+
+                if (fist || fingers === 0) {
+                    if (now - lastGestureTime > GESTURE_COOLDOWN) changeState('TREE');
+                    isControllingCamera = true;
+                    // Interaction logic
+                    const handX = landmarks[9].x;
+                    const handY = landmarks[9].y;
+                    const angle = (0.5 - handX) * Math.PI * 3;
+                    const height = (0.5 - handY) * 400;
+                    const radius = CONFIG.defaultCameraZ;
+                    targetCameraPos.set(
+                        Math.sin(angle) * radius,
+                        height,
+                        Math.cos(angle) * radius
+                    );
+                } else {
+                    isControllingCamera = false;
+                    targetCameraPos.set(0, 0, CONFIG.defaultCameraZ);
+                    
+                    if (now - lastGestureTime > GESTURE_COOLDOWN) {
+                        if (fingers === 1) changeState('ONE');
+                        else if (fingers === 2) changeState('TWO');
+                        else if (fingers === 3) changeState('THREE');
+                        else if (fingers === 5) {
+                            // 只有不在EXPLODE或NAME状态下才触发，防止重置定时器
+                            if (currentState !== 'EXPLODE' && currentState !== 'NAME') {
+                                changeState('EXPLODE');
+                            }
+                        }
+                        lastGestureTime = now;
+                    }
+                }
+            } else {
+                if (currentState !== 'NAME' && currentState !== 'EXPLODE') {
+                    changeState('IDLE');
+                }
+                isControllingCamera = false;
+                targetCameraPos.set(0, 0, CONFIG.defaultCameraZ);
+            }
+        }
+
+        initThree();
+        initMediaPipe();
+        animate();
+    </script>
+</body>
+</html>
